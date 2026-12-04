@@ -140,6 +140,15 @@ jobs:
           project.save
           RUBY
           ADS="$ADS" FIREBASE="$FIREBASE" ruby "$RUNNER_TEMP/packages.rb"
+          # CMake's workspace asks for the legacy build locations (each target's own), which refuse Swift packages: the
+          # workspace takes Xcode's default (the targets still name their own build folders).
+          WS=bn/build/BabylonNative.xcodeproj/project.xcworkspace/xcshareddata/WorkspaceSettings.xcsettings
+          mkdir -p "$(dirname "$WS")"
+          [ -f "$WS" ] || printf '%s' '<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict/></plist>' > "$WS"
+          plutil -replace BuildLocationStyle -string UseAppPreferences "$WS"
+          plutil -replace DerivedDataLocationStyle -string Default "$WS"
+          plutil -remove CustomBuildLocationType "$WS" 2>/dev/null || true
+          cat "$WS"
           xcodebuild -resolvePackageDependencies -project bn/build/BabylonNative.xcodeproj -scheme BlockBusterGame -derivedDataPath bn/dd | tail -n 5
       - name: Archive the app (signed when exported)
         env:
