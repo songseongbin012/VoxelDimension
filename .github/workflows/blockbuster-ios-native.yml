@@ -137,6 +137,11 @@ jobs:
           if ENV['FIREBASE'] == 'true'
             add.call('https://github.com/firebase/firebase-ios-sdk.git', { 'kind' => 'upToNextMajorVersion', 'minimumVersion' => '11.0.0' }, ['FirebaseCore', 'FirebaseAnalytics'])
           end
+          # SYMROOT (CMake sets it for the project) is what Xcode calls legacy build locations, which refuse packages; each
+          # target keeps its own CONFIGURATION_BUILD_DIR, so the libraries are still built where the link step looks.
+          ([project] + project.targets).each do |owner|
+            owner.build_configurations.each { |c| c.build_settings.delete('SYMROOT') }
+          end
           project.save
           RUBY
           ADS="$ADS" FIREBASE="$FIREBASE" ruby "$RUNNER_TEMP/packages.rb"
