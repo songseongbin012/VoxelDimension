@@ -142,6 +142,14 @@ jobs:
           ([project] + project.targets).each do |owner|
             owner.build_configurations.each { |c| c.build_settings.delete('SYMROOT') }
           end
+          # The app itself is built in Xcode's own products folder: the packages put their resource bundles there (Firebase's
+          # Promises / nanopb / GoogleUtilities privacy bundles), and the app's copy step looked for them in the folder CMake
+          # names for the app, where they never are - the archive failed at that copy. The libraries the app links are named
+          # by their paths, so they are found as before.
+          target.build_configurations.each do |c|
+            puts "app products folder (#{c.name}): #{c.build_settings['CONFIGURATION_BUILD_DIR']} -> Xcode's"
+            c.build_settings.delete('CONFIGURATION_BUILD_DIR')
+          end
           project.save
           RUBY
           ADS="$ADS" FIREBASE="$FIREBASE" ruby "$RUNNER_TEMP/packages.rb"
