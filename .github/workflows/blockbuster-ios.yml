@@ -137,6 +137,19 @@ jobs:
           fi
           # Firebase reads GoogleService-Info.plist from the bundle's top: the game's copy is in public/.
           if [ -f "$APP/public/GoogleService-Info.plist" ]; then cp "$APP/public/GoogleService-Info.plist" "$APP/GoogleService-Info.plist"; fi
+          node -e '
+            const fs = require("fs");
+            const { ads } = require(require("path").resolve(process.argv[1]));
+            if (!ads || !ads.tracking || !ads.trackingKo) process.exit(0);
+            for (const [lang, text] of [["en", ads.tracking], ["ko", ads.trackingKo]]) {
+              const dir = process.argv[2] + "/" + lang + ".lproj";
+              fs.mkdirSync(dir, { recursive: true });
+              fs.writeFileSync(dir + "/InfoPlist.strings", JSON.stringify({ NSUserTrackingUsageDescription: text }));
+            }
+          ' ../../bb-ios/config.json "$APP"
+          for F in "$APP/en.lproj/InfoPlist.strings" "$APP/ko.lproj/InfoPlist.strings"; do
+            if [ -f "$F" ]; then plutil -convert binary1 "$F"; fi
+          done
           # An unsigned app carries no entitlements, and the export signs with the ones it finds in the app's
           # signature: a placeholder signature holding them (Game Center) hands them to the export.
           if [ -f App/App.entitlements ]; then
