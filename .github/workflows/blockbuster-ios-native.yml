@@ -107,6 +107,8 @@ jobs:
           set -e
           ADS=$(node -p "!!require('./upload/bb-ios/config.json').ads")
           FIREBASE=$(node -p "!!require('./upload/bb-ios/config.json').firebase")
+          UNITY=$(node -p "!!(require('./upload/bb-ios/config.json').ads || {}).unity")
+          META=$(node -p "!!(require('./upload/bb-ios/config.json').ads || {}).meta")
           if [ "$ADS" != "true" ] && [ "$FIREBASE" != "true" ]; then echo "No ads or Firebase: no packages."; exit 0; fi
           gem install --user-install --no-document xcodeproj > /dev/null
           export GEM_HOME="$(ruby -e 'print Gem.user_dir')"
@@ -131,8 +133,16 @@ jobs:
             puts "package #{url} #{products.join(', ')}"
           end
           if ENV['ADS'] == 'true'
-            add.call('https://github.com/googleads/swift-package-manager-google-mobile-ads.git', { 'kind' => 'exactVersion', 'version' => '11.13.0' }, ['GoogleMobileAds'])
-            add.call('https://github.com/googleads/swift-package-manager-google-user-messaging-platform.git', { 'kind' => 'upToNextMajorVersion', 'minimumVersion' => '2.7.0' }, ['GoogleUserMessagingPlatform'])
+            add.call('https://github.com/googleads/swift-package-manager-google-mobile-ads.git', { 'kind' => 'exactVersion', 'version' => '13.13.0' }, ['GoogleMobileAds'])
+            add.call('https://github.com/googleads/swift-package-manager-google-user-messaging-platform.git', { 'kind' => 'upToNextMajorVersion', 'minimumVersion' => '3.1.0' }, ['GoogleUserMessagingPlatform'])
+          end
+          if ENV['ADS'] == 'true' && ENV['UNITY'] == 'true'
+            add.call('https://github.com/googleads/googleads-mobile-ios-mediation-unity.git', { 'kind' => 'revision', 'revision' => '85ed786e866d6de9cdb30c9059c36d77bcb76af4' }, ['UnityAdapterTarget'])
+            add.call('https://github.com/Unity-Technologies/Unity-Ads-Swift-Package.git', { 'kind' => 'exactVersion', 'version' => '4.22.0' }, ['UnityAds'])
+          end
+          if ENV['ADS'] == 'true' && ENV['META'] == 'true'
+            add.call('https://github.com/googleads/googleads-mobile-ios-mediation-meta.git', { 'kind' => 'revision', 'revision' => '1b27e078d5bbce9ee28ab102af6a113b2e95942d' }, ['MetaAdapterTarget'])
+            add.call('https://github.com/facebook/FBAudienceNetwork.git', { 'kind' => 'exactVersion', 'version' => '6.22.1' }, ['FBAudienceNetwork'])
           end
           if ENV['FIREBASE'] == 'true'
             add.call('https://github.com/firebase/firebase-ios-sdk.git', { 'kind' => 'upToNextMajorVersion', 'minimumVersion' => '11.0.0' }, ['FirebaseCore', 'FirebaseAnalytics'])
@@ -152,7 +162,7 @@ jobs:
           end
           project.save
           RUBY
-          ADS="$ADS" FIREBASE="$FIREBASE" ruby "$RUNNER_TEMP/packages.rb"
+          ADS="$ADS" UNITY="$UNITY" META="$META" FIREBASE="$FIREBASE" ruby "$RUNNER_TEMP/packages.rb"
           # CMake's workspace asks for the legacy build locations (each target's own), which refuse Swift packages: the
           # workspace takes Xcode's default (the targets still name their own build folders).
           WS=bn/build/BabylonNative.xcodeproj/project.xcworkspace/xcshareddata/WorkspaceSettings.xcsettings
@@ -217,6 +227,19 @@ jobs:
             if [ -n "$TRACK" ]; then plutil -replace NSUserTrackingUsageDescription -string "$TRACK" "$PLIST"; fi
             echo "AdMob app $(cfg ads.appId)"
           fi
+          node -e '
+            const fs = require("fs");
+            const { ads } = require(require("path").resolve(process.argv[1]));
+            if (!ads || !ads.tracking || !ads.trackingKo) process.exit(0);
+            for (const [lang, text] of [["en", ads.tracking], ["ko", ads.trackingKo]]) {
+              const dir = process.argv[2] + "/" + lang + ".lproj";
+              fs.mkdirSync(dir, { recursive: true });
+              fs.writeFileSync(dir + "/InfoPlist.strings", JSON.stringify({ NSUserTrackingUsageDescription: text }));
+            }
+          ' ./upload/bb-ios/config.json "$APP"
+          for F in "$APP/en.lproj/InfoPlist.strings" "$APP/ko.lproj/InfoPlist.strings"; do
+            if [ -f "$F" ]; then plutil -convert binary1 "$F"; fi
+          done
           # Firebase reads GoogleService-Info.plist from the app's own folder.
           if [ -f upload/bb-ios/GoogleService-Info.plist ]; then cp upload/bb-ios/GoogleService-Info.plist "$APP/"; echo "Firebase: GoogleService-Info.plist"; fi
           if [ "$(cfg configuration)" != "Shipping" ]; then
