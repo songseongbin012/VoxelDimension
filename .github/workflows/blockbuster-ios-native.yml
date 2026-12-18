@@ -88,12 +88,15 @@ jobs:
           if [ ! -d bn/miniaudio ]; then git clone -q --depth 1 --branch "$MINIAUDIO_TAG" https://github.com/mackron/miniaudio.git bn/miniaudio; fi
           # The host's own sources at a fixed place (the build's paths stay the same from run to run).
           rm -rf bn/host && cp -R upload/native bn/host
+      # NativeCamera and NativeXr (ARKit) are on by default; no game uses them, and App Store Connect refuses an app that
+      # refers to the camera without a usage text (ITMS-90683). The check after the archive looks for the camera again.
       - name: Xcode project (CMake)
         run: |
           set -e
           cmake -G Xcode -S bn/BabylonNative -B bn/build \
             -D IOS=ON -D PLATFORM=OS64 -D DEPLOYMENT_TARGET=16.0 \
             -D BABYLON_NATIVE_BUILD_APPS=OFF -D CMAKE_XCODE_GENERATE_SCHEME=ON \
+            -D BABYLON_NATIVE_PLUGIN_NATIVECAMERA=OFF -D BABYLON_NATIVE_PLUGIN_NATIVEXR=OFF \
             -D CMAKE_XCODE_ATTRIBUTE_SKIP_INSTALL=YES -D CMAKE_SUPPRESS_REGENERATION=ON \
             -D "BB_GAME_APP_DIR=$PWD/bn/host/ios" -D "BB_HOST_SOURCE_DIR=$PWD/bn/host/Source" \
             -D "BB_MINIAUDIO_DIR=$PWD/bn/miniaudio" -D "FETCHCONTENT_SOURCE_DIR_ARCANA.CPP=$PWD/bn/arcana" \
@@ -214,6 +217,10 @@ jobs:
           APP=$(ls -d "$RUNNER_TEMP"/App.xcarchive/Products/Applications/*.app | head -n 1)
           rm -rf "$APP/game" && cp -R upload/game "$APP/game"
           PLIST="$APP/Info.plist"
+          CAMERA=$(xcrun nm -u "$APP/BlockBusterGame" | grep -E "OBJC_CLASS_.*_(AVCapture|ARSession|ARWorldTracking)" | sort -u | tr '\n' ' ' || true)
+          CAMTEXT=$(cfg cameraUsage)
+          if [ -n "$CAMTEXT" ]; then plutil -replace NSCameraUsageDescription -string "$CAMTEXT" "$PLIST"; fi
+          if [ -z "$CAMERA" ]; then echo "Camera: not in the app"; elif [ -n "$CAMTEXT" ]; then echo "Camera: in the app, with its usage description"; else echo "::warning::The app refers to the camera and has no Camera Usage Description (Project Settings > Platforms > iOS; App Store Connect asks for NSCameraUsageDescription, ITMS-90683): $CAMERA"; fi
           plutil -replace CFBundleDisplayName -string "$(cfg product)" "$PLIST"
           ORIENT=$(node -p "JSON.stringify(require('./upload/bb-ios/config.json').orientations)")
           plutil -replace UISupportedInterfaceOrientations -json "$ORIENT" "$PLIST"
