@@ -110,6 +110,7 @@ jobs:
           set -e
           ADS=$(node -p "!!require('./upload/bb-ios/config.json').ads")
           FIREBASE=$(node -p "!!require('./upload/bb-ios/config.json').firebase")
+          FIREBASE_PRODUCTS=$(node -p "const f = require('./upload/bb-ios/config.json').firebase || {}; ['FirebaseCore', f.analytics !== false ? 'FirebaseAnalytics' : '', f.crashlytics ? 'FirebaseCrashlytics' : '', f.remoteConfig ? 'FirebaseRemoteConfig' : '', f.messaging ? 'FirebaseMessaging' : ''].filter(Boolean).join(',')")
           UNITY=$(node -p "!!(require('./upload/bb-ios/config.json').ads || {}).unity")
           META=$(node -p "!!(require('./upload/bb-ios/config.json').ads || {}).meta")
           if [ "$ADS" != "true" ] && [ "$FIREBASE" != "true" ]; then echo "No ads or Firebase: no packages."; exit 0; fi
@@ -148,7 +149,7 @@ jobs:
             add.call('https://github.com/facebook/FBAudienceNetwork.git', { 'kind' => 'exactVersion', 'version' => '6.22.1' }, ['FBAudienceNetwork'])
           end
           if ENV['FIREBASE'] == 'true'
-            add.call('https://github.com/firebase/firebase-ios-sdk.git', { 'kind' => 'upToNextMajorVersion', 'minimumVersion' => '11.0.0' }, ['FirebaseCore', 'FirebaseAnalytics'])
+            add.call('https://github.com/firebase/firebase-ios-sdk.git', { 'kind' => 'upToNextMajorVersion', 'minimumVersion' => '11.0.0' }, ENV['FIREBASE_PRODUCTS'].split(','))
           end
           # SYMROOT (CMake sets it for the project) is what Xcode calls legacy build locations, which refuse packages; each
           # target keeps its own CONFIGURATION_BUILD_DIR, so the libraries are still built where the link step looks.
@@ -165,7 +166,7 @@ jobs:
           end
           project.save
           RUBY
-          ADS="$ADS" UNITY="$UNITY" META="$META" FIREBASE="$FIREBASE" ruby "$RUNNER_TEMP/packages.rb"
+          ADS="$ADS" UNITY="$UNITY" META="$META" FIREBASE="$FIREBASE" FIREBASE_PRODUCTS="$FIREBASE_PRODUCTS" ruby "$RUNNER_TEMP/packages.rb"
           # CMake's workspace asks for the legacy build locations (each target's own), which refuse Swift packages: the
           # workspace takes Xcode's default (the targets still name their own build folders).
           WS=bn/build/BabylonNative.xcodeproj/project.xcworkspace/xcshareddata/WorkspaceSettings.xcsettings
@@ -236,15 +237,15 @@ jobs:
           fi
           node -e '
             const fs = require("fs");
-            const { ads } = require(require("path").resolve(process.argv[1]));
-            if (!ads || !ads.tracking || !ads.trackingKo) process.exit(0);
-            for (const [lang, text] of [["en", ads.tracking], ["ko", ads.trackingKo]]) {
+            const { localized } = require(require("path").resolve(process.argv[1]));
+            for (const [lang, texts] of Object.entries(localized || {})) {
               const dir = process.argv[2] + "/" + lang + ".lproj";
               fs.mkdirSync(dir, { recursive: true });
-              fs.writeFileSync(dir + "/InfoPlist.strings", JSON.stringify({ NSUserTrackingUsageDescription: text }));
+              fs.writeFileSync(dir + "/InfoPlist.strings", JSON.stringify(texts));
+              console.log("Localized: " + lang + " " + Object.keys(texts).join(", "));
             }
           ' ./upload/bb-ios/config.json "$APP"
-          for F in "$APP/en.lproj/InfoPlist.strings" "$APP/ko.lproj/InfoPlist.strings"; do
+          for F in "$APP"/*.lproj/InfoPlist.strings; do
             if [ -f "$F" ]; then plutil -convert binary1 "$F"; fi
           done
           # Firebase reads GoogleService-Info.plist from the app's own folder.
@@ -266,11 +267,24 @@ jobs:
           /usr/libexec/PlistBuddy -c "Merge $RUNNER_TEMP/icon.plist" "$PLIST"
           # Game Center: an unsigned app carries no entitlements and the export signs with the ones it finds in the app, so
           # the app is signed ad hoc with the entitlement first (as the WebView app's workflow does).
-          if [ "$(cfg gameCenter)" = "true" ]; then
-            printf '%s' '<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict><key>com.apple.developer.game-center</key><true/></dict></plist>' > "$RUNNER_TEMP/App.entitlements"
+          GC=$(node -p "require('./upload/bb-ios/config.json').gameCenter === true")
+          PUSH=$(node -p "!!(require('./upload/bb-ios/config.json').firebase || {}).messaging")
+          if [ "$PUSH" = "true" ]; then plutil -replace UIBackgroundModes -json '["remote-notification"]' "$PLIST"; echo "Push: remote-notification background mode"; fi
+          if [ "$GC" = "true" ] || [ "$PUSH" = "true" ]; then
+            printf '%s' '<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict/></plist>' > "$RUNNER_TEMP/App.entitlements"
+            if [ "$GC" = "true" ]; then /usr/libexec/PlistBuddy -c "Add :com.apple.developer.game-center bool true" "$RUNNER_TEMP/App.entitlements"; echo "Game Center: entitlement added"; fi
+            if [ "$PUSH" = "true" ]; then /usr/libexec/PlistBuddy -c "Add :aps-environment string production" "$RUNNER_TEMP/App.entitlements"; echo "Push: aps-environment entitlement added"; fi
             codesign --force --sign - --timestamp=none --entitlements "$RUNNER_TEMP/App.entitlements" "$APP"
-            codesign -d --entitlements - "$APP" 2>/dev/null | grep -q "game-center" && echo "Game Center: entitlement placed"
+            codesign -d --entitlements - "$APP" 2>/dev/null | grep -qE "game-center|aps-environment" && echo "Entitlements placed"
           fi
+          (
+          if [ "$(node -p "!!(require('./upload/bb-ios/config.json').firebase || {}).crashlytics && require('./upload/bb-ios/config.json').configuration === 'Shipping'")" != "true" ]; then echo "No Crashlytics symbols sent (only a Shipping build with Crashlytics sends them)."; exit 0; fi
+          UP=$(find ~/Library/Developer/Xcode/DerivedData "$PWD" -path "*Crashlytics/upload-symbols" -type f 2>/dev/null | head -n 1)
+          APP=$(ls -d "$RUNNER_TEMP"/App.xcarchive/Products/Applications/*.app | head -n 1)
+          GSP="$APP/GoogleService-Info.plist"; [ -f "$GSP" ] || GSP="$APP/public/GoogleService-Info.plist"
+          if [ -z "$UP" ] || [ ! -f "$GSP" ]; then echo "::warning::Crashlytics' upload-symbols or the app's GoogleService-Info.plist was not found: iOS crash reports show addresses until the dSYMs are uploaded (Firebase console › Crashlytics › dSYMs)"; exit 0; fi
+          "$UP" -gsp "$GSP" -p ios "$RUNNER_TEMP/App.xcarchive/dSYMs" && echo "Crashlytics: dSYMs uploaded" || echo "::warning::Crashlytics' dSYM upload failed"
+          )
           du -sh "$APP"
           echo "$(cfg appId) $(cfg version) ($(cfg build)) $(cfg configuration)"
       - name: App Store Connect API key
