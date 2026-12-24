@@ -248,6 +248,10 @@ jobs:
           for F in "$APP"/*.lproj/InfoPlist.strings; do
             if [ -f "$F" ]; then plutil -convert binary1 "$F"; fi
           done
+          if [ "$(node -p "const c = require('./upload/bb-ios/config.json'); !!(c.ads && c.firebase && c.firebase.analytics !== false)")" = "true" ]; then
+            plutil -replace FIREBASE_ANALYTICS_COLLECTION_ENABLED -bool NO "$PLIST"
+            echo "Firebase Analytics: off until the player's consent"
+          fi
           # Firebase reads GoogleService-Info.plist from the app's own folder.
           if [ -f upload/bb-ios/GoogleService-Info.plist ]; then cp upload/bb-ios/GoogleService-Info.plist "$APP/"; echo "Firebase: GoogleService-Info.plist"; fi
           if [ "$(cfg configuration)" != "Shipping" ]; then
