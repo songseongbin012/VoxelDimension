@@ -201,7 +201,8 @@ jobs:
           EOF
           xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/App.xcarchive" -exportPath "$RUNNER_TEMP/export" \
             -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
-            -allowProvisioningUpdates -authenticationKeyPath "$ASC_KEY_PATH" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+            -allowProvisioningUpdates -authenticationKeyPath "$ASC_KEY_PATH" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID" > "$RUNNER_TEMP/export.log" 2>&1 \
+            || { cat "$RUNNER_TEMP/export.log"; grep -E "error:|Error Domain" "$RUNNER_TEMP/export.log" | sort -u | head -n 8 | cut -c1-900 | sed 's/^/::error::/'; exit 1; }
           ls -la "$RUNNER_TEMP/export"
           # A Game Center / push app whose signature lacks the entitlement cannot be sent to review (or gets no push): stop here.
           if [ -f game/ios/App/App/App.entitlements ]; then
