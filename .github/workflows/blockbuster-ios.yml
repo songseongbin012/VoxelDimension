@@ -89,6 +89,10 @@ jobs:
             if [ -n "$TRACK" ]; then plutil -replace NSUserTrackingUsageDescription -string "$TRACK" "$PLIST"; fi
             echo "AdMob app $(cfg ads.appId)"
           fi
+          if [ "$(node -p "const c = require('./bb-ios/config.json'); !!(c.ads && c.firebase && c.firebase.analytics !== false)")" = "true" ]; then
+            plutil -replace FIREBASE_ANALYTICS_COLLECTION_ENABLED -bool NO "$PLIST"
+            echo "Firebase Analytics: off until the player's consent"
+          fi
           PBX=ios/App/App.xcodeproj/project.pbxproj
           sed -i '' -E "s/MARKETING_VERSION = [^;]*;/MARKETING_VERSION = $(cfg version);/g; s/CURRENT_PROJECT_VERSION = [^;]*;/CURRENT_PROJECT_VERSION = $(cfg build);/g" "$PBX"
           GC=$(node -p "require('./bb-ios/config.json').gameCenter === true")
@@ -212,6 +216,92 @@ jobs:
             if grep -q "game-center" game/ios/App/App/App.entitlements; then grep -q "com.apple.developer.game-center" "$RUNNER_TEMP/entitlements.txt" || { echo "::error::The signed app has no com.apple.developer.game-center entitlement"; exit 1; }; fi
             if grep -q "aps-environment" game/ios/App/App/App.entitlements; then grep -q "aps-environment" "$RUNNER_TEMP/entitlements.txt" || { echo "::error::The signed app has no aps-environment (push) entitlement: turn Push Notifications on for the App ID (developer.apple.com › Identifiers)"; exit 1; }; fi
           fi
+      # A check of one build: the same plugin in the iPhone simulator, which hosts are called before and after the consent.
+      - name: Consent check (simulator)
+        continue-on-error: true
+        timeout-minutes: 35
+        working-directory: game/ios/App
+        run: |
+          set +e
+          OUT="$RUNNER_TEMP/ct"; mkdir -p "$OUT" "$RUNNER_TEMP/export"
+          trap 'cd "$RUNNER_TEMP" && tar -czf export/consent-check.tgz ct' EXIT
+          SWIFT=$(find ../../bb-ios/plugin ../../node_modules -name BlockBusterPlugin.swift -not -path "*/.build/*" | tee "$OUT/plugin-paths.txt" | tail -n 1)
+          python3 - <<'PY'
+          import glob,json,os,re
+          for p in open(os.environ["RUNNER_TEMP"]+"/ct/plugin-paths.txt").read().split():
+              if os.path.islink(p): continue
+              t=open(p).read()
+              if "enum BBCheck" in t: continue
+              t=t.replace("override public func load() {","override public func load() {\n        BBCheck.tick()",1)
+              t=t.replace('if call.getBool("games") ?? false { self.signIn(nil) }',"",1)
+              t+='''
+          enum BBCheck {
+              static let t0 = Date()
+              static var answered = false
+              static func views(_ v: UIView) -> [WKWebView] {
+                  return (v as? WKWebView).map { [$0] } ?? v.subviews.flatMap { views($0) }
+              }
+              static func tick() {
+                  DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+                      let want = ProcessInfo.processInfo.environment["BBANSWER"] ?? ""
+                      let time = Date().timeIntervalSince(t0)
+                      let click = time > 50 && !answered && !want.isEmpty
+                      for scene in UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }) {
+                          for w in scene.windows {
+                              for web in views(w) {
+                                  let js = "(function(){var l=[].slice.call(document.querySelectorAll('button,[role=button]'));var t=l.filter(function(x){return x.innerText.trim()===" + "'" + want + "'" + "})[0];if(t&&" + (click ? "true" : "false") + "){t.click();return 'CLICKED '+t.innerText.trim()}return l.map(function(x){return x.innerText.trim()}).join('|').slice(0,200)})()"
+                                  web.evaluateJavaScript(js) { r, _ in
+                                      let s = r as? String ?? ""
+                                      if s.hasPrefix("CLICKED") { answered = true }
+                                      if !s.isEmpty { NSLog("[BBCheck] %.1f s %@", time, s) }
+                                  }
+                              }
+                          }
+                      }
+                      tick()
+                  }
+              }
+          }
+          '''
+              if "import WebKit" not in t: t="import WebKit\nimport UIKit\n"+t
+              open(p,"w").write(t); print("hooked",p)
+          for p in glob.glob("App/public/**/manifest.json",recursive=True):
+              try: m=json.load(open(p))
+              except Exception: continue
+              if "monetization" in m:
+                  m["monetization"]["consentDebugRegion"]="EEA"; json.dump(m,open(p,"w")); print("EEA in",p)
+          PY
+          if [ -d App.xcworkspace ]; then SOURCE="-workspace App.xcworkspace"; else SOURCE="-project App.xcodeproj"; fi
+          xcodebuild $SOURCE -scheme App -configuration Debug -sdk iphonesimulator -destination "generic/platform=iOS Simulator" -derivedDataPath "$RUNNER_TEMP/simdd" \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO 'OTHER_LDFLAGS=$(inherited) -ObjC' CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO build > "$OUT/build.log" 2>&1; echo "sim build $?"
+          grep -E "error:" "$OUT/build.log" | sort -u | head -n 20
+          SIM=$(ls -d "$RUNNER_TEMP"/simdd/Build/Products/Debug-iphonesimulator/*.app | head -n 1)
+          [ -d "$SIM" ] || exit 0
+          [ -f "$SIM/public/GoogleService-Info.plist" ] && cp "$SIM/public/GoogleService-Info.plist" "$SIM/GoogleService-Info.plist"
+          plutil -p "$SIM/Info.plist" | grep -iE "FIREBASE|GADApp|BundleIdentifier" | tee "$OUT/info.txt"
+          codesign --force --deep --sign - "$SIM"
+          ID=$(plutil -extract CFBundleIdentifier raw "$SIM/Info.plist")
+          UDID=$(xcrun simctl list devices available -j | python3 -c "import json,sys; d=json.load(sys.stdin)['devices']; l=[x for k in sorted(d) if 'iOS' in k for x in d[k] if x['name'].startswith('iPhone')]; print(l[-1]['udid']); print(l[-1]['name'],file=sys.stderr)")
+          xcrun simctl boot "$UDID"; xcrun simctl bootstatus "$UDID" -b > /dev/null 2>&1; sleep 20
+          IF=$(route -n get default | awk '/interface/{print $2}')
+          sudo tcpdump -i "$IF" -n -U -w "$OUT/net.pcap" 'port 53 or port 443' > /dev/null 2>&1 &
+          sleep 3
+          run() { # name answer seconds
+            if [ "$1" != again ]; then xcrun simctl uninstall "$UDID" "$ID" > /dev/null 2>&1; xcrun simctl install "$UDID" "$SIM"; sleep 6; fi
+            xcrun simctl spawn "$UDID" log stream --style compact --predicate 'process == "App"' > "$OUT/$1.log" 2>&1 & LOGS=$!
+            sleep 2; echo "$1 start $(python3 -c 'import time;print(time.time())')" | tee -a "$OUT/marks.txt"
+            SIMCTL_CHILD_BBANSWER="$2" xcrun simctl launch "$UDID" "$ID" -FIRDebugEnabled
+            sleep 45; xcrun simctl io "$UDID" screenshot "$OUT/$1-1.png" > /dev/null 2>&1
+            sleep $(($3 - 45)); xcrun simctl io "$UDID" screenshot "$OUT/$1-2.png" > /dev/null 2>&1
+            echo "$1 end $(python3 -c 'import time;print(time.time())')" | tee -a "$OUT/marks.txt"
+            xcrun simctl terminate "$UDID" "$ID"; kill $LOGS; sleep 8
+          }
+          run refuse "Do not consent" 100
+          run again "" 60
+          run grant "Consent" 100
+          sudo pkill tcpdump; sleep 2; sudo chmod 644 "$OUT/net.pcap"
+          grep -hE "BlockBusterAds|BBCheck" "$OUT"/refuse.log "$OUT"/grant.log | tail -n 60
+          ls -la "$OUT"
       - name: Upload to TestFlight
         working-directory: game
         env:
@@ -224,6 +314,8 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: ipa
-          path: ${{ runner.temp }}/export/*.ipa
+          path: |
+            ${{ runner.temp }}/export/*.ipa
+            ${{ runner.temp }}/export/*.tgz
           retention-days: 3
           if-no-files-found: error
