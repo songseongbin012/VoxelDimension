@@ -74,6 +74,10 @@ jobs:
           plutil -replace UIViewControllerBasedStatusBarAppearance -bool NO "$PLIST"
           plutil -replace UIRequiresFullScreen -bool YES "$PLIST"
           plutil -replace ITSAppUsesNonExemptEncryption -bool NO "$PLIST"
+          CAMTEXT=$(cfg cameraUsage)
+          if [ -n "$CAMTEXT" ]; then plutil -replace NSCameraUsageDescription -string "$CAMTEXT" "$PLIST"; fi
+          PHOTOTEXT=$(node -p "require('./bb-ios/config.json').photosUsage || ''")
+          if [ -n "$PHOTOTEXT" ]; then plutil -replace NSPhotoLibraryAddUsageDescription -string "$PHOTOTEXT" "$PLIST"; fi
           ORIENT=$(node -p "JSON.stringify(require('./bb-ios/config.json').orientations)")
           plutil -replace UISupportedInterfaceOrientations -json "$ORIENT" "$PLIST"
           plutil -replace "UISupportedInterfaceOrientations~ipad" -json "$ORIENT" "$PLIST"
@@ -87,15 +91,25 @@ jobs:
           fi
           PBX=ios/App/App.xcodeproj/project.pbxproj
           sed -i '' -E "s/MARKETING_VERSION = [^;]*;/MARKETING_VERSION = $(cfg version);/g; s/CURRENT_PROJECT_VERSION = [^;]*;/CURRENT_PROJECT_VERSION = $(cfg build);/g" "$PBX"
-          if [ "$(cfg gameCenter)" = "true" ]; then
-            printf '%s' '<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict><key>com.apple.developer.game-center</key><true/></dict></plist>' > ios/App/App/App.entitlements
+          GC=$(node -p "require('./bb-ios/config.json').gameCenter === true")
+          PUSH=$(node -p "!!(require('./bb-ios/config.json').firebase || {}).messaging")
+          if [ "$PUSH" = "true" ]; then plutil -replace UIBackgroundModes -json '["remote-notification"]' "$PLIST"; echo "Push: remote-notification background mode"; fi
+          if [ "$GC" = "true" ] || [ "$PUSH" = "true" ]; then
+            printf '%s' '<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict/></plist>' > "ios/App/App/App.entitlements"
+            if [ "$GC" = "true" ]; then /usr/libexec/PlistBuddy -c "Add :com.apple.developer.game-center bool true" "ios/App/App/App.entitlements"; echo "Game Center: entitlement added"; fi
+            if [ "$PUSH" = "true" ]; then /usr/libexec/PlistBuddy -c "Add :aps-environment string production" "ios/App/App/App.entitlements"; echo "Push: aps-environment entitlement added"; fi
             sed -i '' -E "s|(MARKETING_VERSION = [^;]*;)|\1 CODE_SIGN_ENTITLEMENTS = App/App.entitlements;|g" "$PBX"
-            echo "Game Center: entitlement added"
           fi
           ICONS=ios/App/App/Assets.xcassets/AppIcon.appiconset
           rm -f "$ICONS"/*.png
           cp bb-ios/AppIcon.png "$ICONS/AppIcon-1024.png"
           printf '%s' '{"images":[{"filename":"AppIcon-1024.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"xcode","version":1}}' > "$ICONS/Contents.json"
+          # The launch screen (Project Settings › Platforms › iOS › Launch Screen; black when none): in place of the app
+          # framework's own picture, which the launch storyboard shows while the app starts.
+          if [ -f bb-ios/Splash.png ]; then
+            for F in ios/App/App/Assets.xcassets/Splash.imageset/*.png; do cp bb-ios/Splash.png "$F"; done
+            echo "Launch screen: the game's"
+          fi
           echo "$(cfg appId) $(cfg version) ($(cfg build))"
       - name: App Store Connect API key
         env:
@@ -139,23 +153,34 @@ jobs:
           if [ -f "$APP/public/GoogleService-Info.plist" ]; then cp "$APP/public/GoogleService-Info.plist" "$APP/GoogleService-Info.plist"; fi
           node -e '
             const fs = require("fs");
-            const { ads } = require(require("path").resolve(process.argv[1]));
-            if (!ads || !ads.tracking || !ads.trackingKo) process.exit(0);
-            for (const [lang, text] of [["en", ads.tracking], ["ko", ads.trackingKo]]) {
+            const { localized } = require(require("path").resolve(process.argv[1]));
+            for (const [lang, texts] of Object.entries(localized || {})) {
               const dir = process.argv[2] + "/" + lang + ".lproj";
               fs.mkdirSync(dir, { recursive: true });
-              fs.writeFileSync(dir + "/InfoPlist.strings", JSON.stringify({ NSUserTrackingUsageDescription: text }));
+              fs.writeFileSync(dir + "/InfoPlist.strings", JSON.stringify(texts));
+              console.log("Localized: " + lang + " " + Object.keys(texts).join(", "));
             }
           ' ../../bb-ios/config.json "$APP"
-          for F in "$APP/en.lproj/InfoPlist.strings" "$APP/ko.lproj/InfoPlist.strings"; do
+          for F in "$APP"/*.lproj/InfoPlist.strings; do
             if [ -f "$F" ]; then plutil -convert binary1 "$F"; fi
           done
           # An unsigned app carries no entitlements, and the export signs with the ones it finds in the app's
           # signature: a placeholder signature holding them (Game Center) hands them to the export.
           if [ -f App/App.entitlements ]; then
             codesign --force --sign - --timestamp=none --entitlements App/App.entitlements "$APP"
-            codesign -d --entitlements - "$APP" 2>/dev/null | grep -q "game-center" && echo "Entitlements placed in the archive"
+            codesign -d --entitlements - "$APP" 2>/dev/null | grep -qE "game-center|aps-environment" && echo "Entitlements placed in the archive"
           fi
+      - name: Crashlytics symbols
+        working-directory: game/ios/App
+        run: |
+          (
+          if [ "$(node -p "!!(require('../../bb-ios/config.json').firebase || {}).crashlytics && require('../../bb-ios/config.json').configuration === 'Shipping'")" != "true" ]; then echo "No Crashlytics symbols sent (only a Shipping build with Crashlytics sends them)."; exit 0; fi
+          UP=$(find ~/Library/Developer/Xcode/DerivedData "$PWD" -path "*Crashlytics/upload-symbols" -type f 2>/dev/null | head -n 1)
+          APP=$(ls -d "$RUNNER_TEMP"/App.xcarchive/Products/Applications/*.app | head -n 1)
+          GSP="$APP/GoogleService-Info.plist"; [ -f "$GSP" ] || GSP="$APP/public/GoogleService-Info.plist"
+          if [ -z "$UP" ] || [ ! -f "$GSP" ]; then echo "::warning::Crashlytics' upload-symbols or the app's GoogleService-Info.plist was not found: iOS crash reports show addresses until the dSYMs are uploaded (Firebase console › Crashlytics › dSYMs)"; exit 0; fi
+          "$UP" -gsp "$GSP" -p ios "$RUNNER_TEMP/App.xcarchive/dSYMs" && echo "Crashlytics: dSYMs uploaded" || echo "::warning::Crashlytics' dSYM upload failed"
+          )
       - name: Export the IPA
         env:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
@@ -178,12 +203,13 @@ jobs:
             -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
             -allowProvisioningUpdates -authenticationKeyPath "$ASC_KEY_PATH" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID"
           ls -la "$RUNNER_TEMP/export"
-          # A Game Center app whose signature lacks the entitlement cannot be sent to review: stop here.
+          # A Game Center / push app whose signature lacks the entitlement cannot be sent to review (or gets no push): stop here.
           if [ -f game/ios/App/App/App.entitlements ]; then
             mkdir -p "$RUNNER_TEMP/ipa" && unzip -q -o "$RUNNER_TEMP"/export/*.ipa -d "$RUNNER_TEMP/ipa"
             SIGNED=$(ls -d "$RUNNER_TEMP"/ipa/Payload/*.app | head -n 1)
             codesign -d --entitlements - "$SIGNED" 2>/dev/null | tee "$RUNNER_TEMP/entitlements.txt" | grep -v "^Executable" || true
-            grep -q "com.apple.developer.game-center" "$RUNNER_TEMP/entitlements.txt" || { echo "::error::The signed app has no com.apple.developer.game-center entitlement"; exit 1; }
+            if grep -q "game-center" game/ios/App/App/App.entitlements; then grep -q "com.apple.developer.game-center" "$RUNNER_TEMP/entitlements.txt" || { echo "::error::The signed app has no com.apple.developer.game-center entitlement"; exit 1; }; fi
+            if grep -q "aps-environment" game/ios/App/App/App.entitlements; then grep -q "aps-environment" "$RUNNER_TEMP/entitlements.txt" || { echo "::error::The signed app has no aps-environment (push) entitlement: turn Push Notifications on for the App ID (developer.apple.com › Identifiers)"; exit 1; }; fi
           fi
       - name: Upload to TestFlight
         working-directory: game
