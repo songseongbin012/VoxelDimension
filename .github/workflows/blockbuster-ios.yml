@@ -238,6 +238,7 @@ jobs:
           enum BBCheck {
               static let t0 = Date()
               static var answered = false
+              static var answeredTracking = false
               static func views(_ v: UIView) -> [WKWebView] {
                   return (v as? WKWebView).map { [$0] } ?? v.subviews.flatMap { views($0) }
               }
@@ -245,9 +246,13 @@ jobs:
                   guard let m = class_getClassMethod(ATTrackingManager.self, #selector(ATTrackingManager.requestTrackingAuthorization(completionHandler:))) else { return }
                   let block: @convention(block) (AnyObject, @escaping @convention(block) (UInt) -> Void) -> Void = { _, done in
                       NSLog("[BBCheck] tracking question answered")
-                      DispatchQueue.main.async { done(2) }
+                      DispatchQueue.main.async { answeredTracking = true; done(2) }
                   }
                   method_setImplementation(m, imp_implementationWithBlock(block))
+                  // The status follows the answer (Google's form reads it again after the question).
+                  guard let s = class_getClassMethod(ATTrackingManager.self, NSSelectorFromString("trackingAuthorizationStatus")) else { return }
+                  let status: @convention(block) (AnyObject) -> UInt = { _ in answeredTracking ? 2 : 0 }
+                  method_setImplementation(s, imp_implementationWithBlock(status))
               }
               static func tick() {
                   DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
@@ -313,11 +318,10 @@ jobs:
             echo "$1 end $(python3 -c 'import time;print(time.time())')" | tee -a "$OUT/marks.txt"
             xcrun simctl terminate "$UDID" "$ID"; kill $LOGS; sleep 8
           }
-          run refuse "Do not consent" 100
+          run grant "Consent" 110
           run again "" 60
-          run grant "Consent" 100
           sudo pkill tcpdump; sleep 2; sudo chmod 644 "$OUT/net.pcap"
-          grep -hE "BlockBusterAds|BBCheck" "$OUT"/refuse.log "$OUT"/grant.log | tail -n 60
+          grep -hE "BlockBusterAds|BBCheck" "$OUT"/again.log "$OUT"/grant.log | tail -n 60
           ls -la "$OUT"
       - name: Upload to TestFlight
         working-directory: game
