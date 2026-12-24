@@ -232,7 +232,7 @@ jobs:
               if os.path.islink(p): continue
               t=open(p).read()
               if "enum BBCheck" in t: continue
-              t=t.replace("override public func load() {","override public func load() {\n        BBCheck.tick()",1)
+              t=t.replace("override public func load() {","override public func load() {\n        BBCheck.noTrackingQuestion()\n        BBCheck.tick()",1)
               t=t.replace('if call.getBool("games") ?? false { self.signIn(nil) }',"",1)
               t+='''
           enum BBCheck {
@@ -241,11 +241,21 @@ jobs:
               static func views(_ v: UIView) -> [WKWebView] {
                   return (v as? WKWebView).map { [$0] } ?? v.subviews.flatMap { views($0) }
               }
+              static func noTrackingQuestion() { // the simulator has nobody to answer iOS's own question: answered "no" at once
+                  guard let m = class_getClassMethod(ATTrackingManager.self, #selector(ATTrackingManager.requestTrackingAuthorization(completionHandler:))) else { return }
+                  let block: @convention(block) (AnyObject, @escaping @convention(block) (UInt) -> Void) -> Void = { _, done in
+                      NSLog("[BBCheck] tracking question answered")
+                      DispatchQueue.main.async { done(2) }
+                  }
+                  method_setImplementation(m, imp_implementationWithBlock(block))
+              }
               static func tick() {
                   DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
                       let want = ProcessInfo.processInfo.environment["BBANSWER"] ?? ""
                       let time = Date().timeIntervalSince(t0)
-                      let click = time > 50 && !answered && !want.isEmpty
+                      let click = time > 40 && !answered && !want.isEmpty
+                      let d = UserDefaults.standard
+                      NSLog("[BBCheck] %.1f s purposes %@ consent %@", time, d.string(forKey: "IABTCF_PurposeConsents") ?? "-", d.object(forKey: "bb_analytics_consent").map { "\\($0)" } ?? "-")
                       for scene in UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }) {
                           for w in scene.windows {
                               for web in views(w) {
@@ -265,6 +275,13 @@ jobs:
           '''
               if "import WebKit" not in t: t="import WebKit\nimport UIKit\n"+t
               open(p,"w").write(t); print("hooked",p)
+          # A small page instead of the game: it asks the same plugin the same things, without the game's load on a simulator.
+          open("App/public/index.html","w").write("""<!doctype html><html><body style="background:#fff;font:20px sans-serif;padding-top:80px"><p id="p">start</p><script>
+          var n=0,call=function(o){return window.Capacitor.nativePromise("BlockBuster","request",o).then(function(r){return JSON.stringify(r)},function(e){return "error "+(e&&e.message||e)})};
+          function go(){if(!window.Capacitor||!window.Capacitor.nativePromise)return setTimeout(go,200);
+          call({op:"init",ads:true,testDevices:[],consentRegion:"EEA"});call({op:"setUserId",value:"bbcheck"});
+          setInterval(function(){n++;call({op:"logEvent",name:"bb_check",params:{n:n}});call({op:"consentInfo"}).then(function(t){document.getElementById("p").textContent=n+" "+t})},4000)}go();
+          </script></body></html>""")
           for p in glob.glob("App/public/**/manifest.json",recursive=True):
               try: m=json.load(open(p))
               except Exception: continue
