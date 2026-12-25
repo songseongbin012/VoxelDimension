@@ -93,6 +93,10 @@ jobs:
             plutil -replace FIREBASE_ANALYTICS_COLLECTION_ENABLED -bool NO "$PLIST"
             echo "Firebase Analytics: off until the player's consent"
           fi
+          if [ "$(node -p "const c = require('./bb-ios/config.json'); !!(c.ads && c.firebase && c.firebase.crashlytics)")" = "true" ]; then
+            plutil -replace FirebaseCrashlyticsCollectionEnabled -bool NO "$PLIST"
+            echo "Crashlytics: off until the player's consent"
+          fi
           PBX=ios/App/App.xcodeproj/project.pbxproj
           sed -i '' -E "s/MARKETING_VERSION = [^;]*;/MARKETING_VERSION = $(cfg version);/g; s/CURRENT_PROJECT_VERSION = [^;]*;/CURRENT_PROJECT_VERSION = $(cfg build);/g" "$PBX"
           GC=$(node -p "require('./bb-ios/config.json').gameCenter === true")
