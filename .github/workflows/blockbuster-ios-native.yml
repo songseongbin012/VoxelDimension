@@ -252,6 +252,10 @@ jobs:
             plutil -replace FIREBASE_ANALYTICS_COLLECTION_ENABLED -bool NO "$PLIST"
             echo "Firebase Analytics: off until the player's consent"
           fi
+          if [ "$(node -p "const c = require('./upload/bb-ios/config.json'); !!(c.ads && c.firebase && c.firebase.crashlytics)")" = "true" ]; then
+            plutil -replace FirebaseCrashlyticsCollectionEnabled -bool NO "$PLIST"
+            echo "Crashlytics: off until the player's consent"
+          fi
           # Firebase reads GoogleService-Info.plist from the app's own folder.
           if [ -f upload/bb-ios/GoogleService-Info.plist ]; then cp upload/bb-ios/GoogleService-Info.plist "$APP/"; echo "Firebase: GoogleService-Info.plist"; fi
           if [ "$(cfg configuration)" != "Shipping" ]; then
