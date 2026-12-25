@@ -74,15 +74,21 @@ jobs:
               git -C "$1" fetch -q --depth 1 origin "$3" && git -C "$1" -c core.autocrlf=false checkout -q FETCH_HEAD
             fi
           }
-          apply_patch() { # folder patch: applied once; a changed patch puts the sources back first
-            if [ -f "$1.applied" ] && cmp -s "$1.applied" "$2"; then echo "kept: $(basename "$2")"; return; fi
-            git -C "$1" checkout -q -- . && git -C "$1" clean -fdq
-            git -C "$1" apply --ignore-whitespace --whitespace=nowarn "$2"
-            cp "$2" "$1.applied"
-            echo "applied: $(basename "$2")"
+          apply_patch() { # folder patch...: applied once, in order; a changed patch puts the sources back first. A patch that does not apply stops the build.
+            local folder="$1"; shift
+            cat "$@" > "$folder.wanted"
+            if [ -f "$folder.applied" ] && cmp -s "$folder.applied" "$folder.wanted"; then echo "kept: $(basename -a "$@" | tr "\n" " ")"; return; fi
+            rm -f "$folder.applied"
+            git -C "$folder" checkout -q -- . && git -C "$folder" clean -fdq
+            for patch in "$@"; do
+              git -C "$folder" apply --ignore-whitespace --whitespace=nowarn "$patch" || { echo "::error::$(basename "$patch") does not apply to $folder"; exit 1; }
+              echo "applied: $(basename "$patch")"
+            done
+            mv "$folder.wanted" "$folder.applied"
           }
           get bn/BabylonNative https://github.com/BabylonJS/BabylonNative.git "$BN_COMMIT"
-          apply_patch bn/BabylonNative "$PWD/upload/native/android/host.patch"
+          # (texture-blocks: a texture file of GPU blocks - ASTC in a KTX file - goes to the GPU as it is.)
+          apply_patch bn/BabylonNative "$PWD/upload/native/android/host.patch" "$PWD/upload/native/patches/texture-blocks.patch"
           get bn/arcana https://github.com/microsoft/arcana.cpp.git "$ARCANA_COMMIT"
           apply_patch bn/arcana "$PWD/upload/native/patches/arcana-kept-threads.patch"
           if [ ! -d bn/miniaudio ]; then git clone -q --depth 1 --branch "$MINIAUDIO_TAG" https://github.com/mackron/miniaudio.git bn/miniaudio; fi
