@@ -1,0 +1,373 @@
+# Made by the BlockBuster Builder (Platforms › Package Project › iOS, Runtime = Native). It is written again before
+# every build: change the Builder, not this file.
+name: BlockBuster iOS diagnostic
+run-name: BlockBuster iOS diagnostic ${{ inputs.request }}
+on:
+  workflow_dispatch:
+    inputs:
+      asset:
+        description: The game archive (release asset id)
+        required: true
+      request:
+        description: The Builder's build id
+        required: true
+permissions:
+  contents: write
+env:
+  BN_COMMIT: 4043f591e91caa34a75a929cf117b6ba11636c54
+  ARCANA_COMMIT: fe41b17dedea47b5dead98f0271ca284e94ac6a8
+  MINIAUDIO_TAG: 0.11.24
+jobs:
+  ios:
+    runs-on: macos-26
+    timeout-minutes: 150
+    steps:
+      - name: Pick the newest Xcode
+        run: |
+          XC=$(ls -d /Applications/Xcode_*.app 2>/dev/null | grep -v -i beta | sort -V | tail -n 1)
+          if [ -n "$XC" ]; then sudo xcode-select -s "$XC/Contents/Developer"; fi
+          xcodebuild -version
+          cmake --version | head -n 1
+      - name: Check the Apple secrets
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          missing=""
+          for name in APPLE_TEAM_ID ASC_KEY_ID ASC_ISSUER_ID ASC_KEY_P8; do
+            if [ -z "${!name}" ]; then missing="$missing $name"; fi
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::Missing repository secrets:$missing (Settings › Secrets and variables › Actions)."
+            exit 1
+          fi
+      - name: Download the game
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/octet-stream" \
+            "https://api.github.com/repos/${{ github.repository }}/releases/assets/${{ inputs.asset }}" -o game.tar.gz
+          mkdir upload
+          tar -xzf game.tar.gz -C upload
+          rm game.tar.gz
+          du -sh upload/game upload/native
+          echo "HOST_HASH=$(cat upload/native/android/host.patch upload/native/patches/*.patch | shasum | cut -c1-16)" >> "$GITHUB_ENV"
+      # Babylon Native's sources and Xcode's build products from the last run (only what changed is compiled again).
+      - name: Restore the engine build
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            bn
+          key: bn-ios-1-${{ env.BN_COMMIT }}-${{ env.HOST_HASH }}-${{ github.run_id }}
+          restore-keys: |
+            bn-iosdiag-1-${{ env.BN_COMMIT }}-${{ env.HOST_HASH }}-
+            bn-ios-1-${{ env.BN_COMMIT }}-${{ env.HOST_HASH }}-
+            bn-ios-1-${{ env.BN_COMMIT }}-
+      - name: Engine sources (Babylon Native + patches)
+        run: |
+          set -e
+          mkdir -p bn
+          get() { # folder url commit
+            if [ ! -d "$1/.git" ]; then
+              git init -q "$1" && git -C "$1" remote add origin "$2"
+              git -C "$1" fetch -q --depth 1 origin "$3" && git -C "$1" -c core.autocrlf=false checkout -q FETCH_HEAD
+            fi
+          }
+          apply_patch() { # folder patch...: applied once, in order; a changed patch puts the sources back first. A patch that does not apply stops the build.
+            local folder="$1"; shift
+            cat "$@" > "$folder.wanted"
+            if [ -f "$folder.applied" ] && cmp -s "$folder.applied" "$folder.wanted"; then echo "kept: $(basename -a "$@" | tr "\n" " ")"; return; fi
+            rm -f "$folder.applied"
+            git -C "$folder" checkout -q -- . && git -C "$folder" clean -fdq
+            for patch in "$@"; do
+              git -C "$folder" apply --ignore-whitespace --whitespace=nowarn "$patch" || { echo "::error::$(basename "$patch") does not apply to $folder"; exit 1; }
+              echo "applied: $(basename "$patch")"
+            done
+            mv "$folder.wanted" "$folder.applied"
+          }
+          get bn/BabylonNative https://github.com/BabylonJS/BabylonNative.git "$BN_COMMIT"
+          # (texture-blocks: a texture file of GPU blocks - ASTC in a KTX file - goes to the GPU as it is.)
+          apply_patch bn/BabylonNative "$PWD/upload/native/android/host.patch" "$PWD/upload/native/patches/texture-blocks.patch"
+          get bn/arcana https://github.com/microsoft/arcana.cpp.git "$ARCANA_COMMIT"
+          apply_patch bn/arcana "$PWD/upload/native/patches/arcana-kept-threads.patch"
+          if [ ! -d bn/miniaudio ]; then git clone -q --depth 1 --branch "$MINIAUDIO_TAG" https://github.com/mackron/miniaudio.git bn/miniaudio; fi
+          # The host's own sources at a fixed place (the build's paths stay the same from run to run).
+          rm -rf bn/host && cp -R upload/native bn/host
+      # NativeCamera and NativeXr (ARKit) are on by default; no game uses them, and App Store Connect refuses an app that
+      # refers to the camera without a usage text (ITMS-90683). The check after the archive looks for the camera again.
+      - name: Xcode project (CMake)
+        run: |
+          set -e
+          cmake -G Xcode -S bn/BabylonNative -B bn/build \
+            -D IOS=ON -D PLATFORM=OS64 -D DEPLOYMENT_TARGET=16.0 \
+            -D BABYLON_NATIVE_BUILD_APPS=OFF -D CMAKE_XCODE_GENERATE_SCHEME=ON \
+            -D BABYLON_NATIVE_PLUGIN_NATIVECAMERA=OFF -D BABYLON_NATIVE_PLUGIN_NATIVEXR=OFF \
+            -D CMAKE_XCODE_ATTRIBUTE_SKIP_INSTALL=YES -D CMAKE_SUPPRESS_REGENERATION=ON \
+            -D "BB_GAME_APP_DIR=$PWD/bn/host/ios" -D "BB_HOST_SOURCE_DIR=$PWD/bn/host/Source" \
+            -D "BB_MINIAUDIO_DIR=$PWD/bn/miniaudio" -D "FETCHCONTENT_SOURCE_DIR_ARCANA.CPP=$PWD/bn/arcana" \
+            -D "BB_IOS_BUNDLE_ID=$(node -p "require('./upload/bb-ios/config.json').appId")" > configure.log 2>&1 \
+            || { tail -n 80 configure.log; exit 1; }
+          tail -n 5 configure.log
+      # The plugin's ad / Firebase SDKs as Swift packages of the app target (the plugin compiles those parts only with them).
+      # CMake writes no package references: they go into the generated project here (it is not regenerated by the build).
+      - name: SDKs (Swift packages)
+        run: |
+          set -e
+          ADS=$(node -p "!!require('./upload/bb-ios/config.json').ads")
+          FIREBASE=$(node -p "!!require('./upload/bb-ios/config.json').firebase")
+          FIREBASE_PRODUCTS=$(node -p "const f = require('./upload/bb-ios/config.json').firebase || {}; ['FirebaseCore', f.analytics !== false ? 'FirebaseAnalytics' : '', f.crashlytics ? 'FirebaseCrashlytics' : '', f.remoteConfig ? 'FirebaseRemoteConfig' : '', f.messaging ? 'FirebaseMessaging' : ''].filter(Boolean).join(',')")
+          UNITY=$(node -p "!!(require('./upload/bb-ios/config.json').ads || {}).unity")
+          META=$(node -p "!!(require('./upload/bb-ios/config.json').ads || {}).meta")
+          if [ "$ADS" != "true" ] && [ "$FIREBASE" != "true" ]; then echo "No ads or Firebase: no packages."; exit 0; fi
+          gem install --user-install --no-document xcodeproj > /dev/null
+          export GEM_HOME="$(ruby -e 'print Gem.user_dir')"
+          cat > "$RUNNER_TEMP/packages.rb" <<'RUBY'
+          require 'xcodeproj'
+          project = Xcodeproj::Project.open('bn/build/BabylonNative.xcodeproj')
+          target = project.targets.find { |t| t.name == 'BlockBusterGame' } or abort('no BlockBusterGame target')
+          add = lambda do |url, requirement, products|
+            ref = project.new(Xcodeproj::Project::Object::XCRemoteSwiftPackageReference)
+            ref.repositoryURL = url
+            ref.requirement = requirement
+            project.root_object.package_references << ref
+            products.each do |name|
+              dep = project.new(Xcodeproj::Project::Object::XCSwiftPackageProductDependency)
+              dep.package = ref
+              dep.product_name = name
+              target.package_product_dependencies << dep
+              file = project.new(Xcodeproj::Project::Object::PBXBuildFile)
+              file.product_ref = dep
+              target.frameworks_build_phase.files << file
+            end
+            puts "package #{url} #{products.join(', ')}"
+          end
+          if ENV['ADS'] == 'true'
+            add.call('https://github.com/googleads/swift-package-manager-google-mobile-ads.git', { 'kind' => 'exactVersion', 'version' => '13.13.0' }, ['GoogleMobileAds'])
+            add.call('https://github.com/googleads/swift-package-manager-google-user-messaging-platform.git', { 'kind' => 'upToNextMajorVersion', 'minimumVersion' => '3.1.0' }, ['GoogleUserMessagingPlatform'])
+          end
+          if ENV['ADS'] == 'true' && ENV['UNITY'] == 'true'
+            add.call('https://github.com/googleads/googleads-mobile-ios-mediation-unity.git', { 'kind' => 'revision', 'revision' => '85ed786e866d6de9cdb30c9059c36d77bcb76af4' }, ['UnityAdapterTarget'])
+            add.call('https://github.com/Unity-Technologies/Unity-Ads-Swift-Package.git', { 'kind' => 'exactVersion', 'version' => '4.22.0' }, ['UnityAds'])
+          end
+          if ENV['ADS'] == 'true' && ENV['META'] == 'true'
+            add.call('https://github.com/googleads/googleads-mobile-ios-mediation-meta.git', { 'kind' => 'revision', 'revision' => '1b27e078d5bbce9ee28ab102af6a113b2e95942d' }, ['MetaAdapterTarget'])
+            add.call('https://github.com/facebook/FBAudienceNetwork.git', { 'kind' => 'exactVersion', 'version' => '6.22.1' }, ['FBAudienceNetwork'])
+          end
+          if ENV['FIREBASE'] == 'true'
+            add.call('https://github.com/firebase/firebase-ios-sdk.git', { 'kind' => 'upToNextMajorVersion', 'minimumVersion' => '11.0.0' }, ENV['FIREBASE_PRODUCTS'].split(','))
+          end
+          # SYMROOT (CMake sets it for the project) is what Xcode calls legacy build locations, which refuse packages; each
+          # target keeps its own CONFIGURATION_BUILD_DIR, so the libraries are still built where the link step looks.
+          ([project] + project.targets).each do |owner|
+            owner.build_configurations.each { |c| c.build_settings.delete('SYMROOT') }
+          end
+          # The app itself is built in Xcode's own products folder: the packages put their resource bundles there (Firebase's
+          # Promises / nanopb / GoogleUtilities privacy bundles), and the app's copy step looked for them in the folder CMake
+          # names for the app, where they never are - the archive failed at that copy. The libraries the app links are named
+          # by their paths, so they are found as before.
+          target.build_configurations.each do |c|
+            puts "app products folder (#{c.name}): #{c.build_settings['CONFIGURATION_BUILD_DIR']} -> Xcode's"
+            c.build_settings.delete('CONFIGURATION_BUILD_DIR')
+          end
+          project.save
+          RUBY
+          ADS="$ADS" UNITY="$UNITY" META="$META" FIREBASE="$FIREBASE" FIREBASE_PRODUCTS="$FIREBASE_PRODUCTS" ruby "$RUNNER_TEMP/packages.rb"
+          # CMake's workspace asks for the legacy build locations (each target's own), which refuse Swift packages: the
+          # workspace takes Xcode's default (the targets still name their own build folders).
+          WS=bn/build/BabylonNative.xcodeproj/project.xcworkspace/xcshareddata/WorkspaceSettings.xcsettings
+          mkdir -p "$(dirname "$WS")"
+          [ -f "$WS" ] || printf '%s' '<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict/></plist>' > "$WS"
+          plutil -replace BuildLocationStyle -string UseAppPreferences "$WS"
+          plutil -replace DerivedDataLocationStyle -string Default "$WS"
+          plutil -remove CustomBuildLocationType "$WS" 2>/dev/null || true
+          cat "$WS"
+          xcodebuild -resolvePackageDependencies -project bn/build/BabylonNative.xcodeproj -scheme BlockBusterGame -derivedDataPath bn/dd | tail -n 5
+      - name: Archive the app (signed when exported)
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          cfg() { node -p "require('./upload/bb-ios/config.json').$1"; }
+          STATUS=0
+          node bn/host/ios/bx-wait.mjs bn/build/_deps
+          node bn/host/ios/bgfx-diag.mjs bn/build/_deps/bgfx-src/src
+          xcodebuild -project bn/build/BabylonNative.xcodeproj -scheme BlockBusterGame -configuration Release \
+            -destination "generic/platform=iOS" -derivedDataPath bn/dd -archivePath "$RUNNER_TEMP/App.xcarchive" \
+            MARKETING_VERSION="$(cfg version)" CURRENT_PROJECT_VERSION="$(cfg build)" DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            archive > build.log 2>&1 || STATUS=$?
+          if [ $STATUS -ne 0 ]; then
+            grep -E "error:|error |fatal|Undefined symbol|ld: " build.log | sort -u | head -n 80
+            tail -n 40 build.log
+            exit $STATUS
+          fi
+          grep -E "warning: .*BlockBusterGame|ARCHIVE SUCCEEDED" build.log | tail -n 5
+          ls "$RUNNER_TEMP/App.xcarchive/Products/Applications"
+      - name: Keep the engine build
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            bn
+          key: bn-iosdiag-1-${{ env.BN_COMMIT }}-${{ env.HOST_HASH }}-${{ github.run_id }}
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: logs
+          path: |
+            configure.log
+            build.log
+          retention-days: 3
+          if-no-files-found: ignore
+      - name: The game, its name and icon
+        run: |
+          set -e
+          cfg() { node -p "require('./upload/bb-ios/config.json').$1"; }
+          APP=$(ls -d "$RUNNER_TEMP"/App.xcarchive/Products/Applications/*.app | head -n 1)
+          rm -rf "$APP/game" && cp -R upload/game "$APP/game"
+          PLIST="$APP/Info.plist"
+          CAMERA=$(xcrun nm -u "$APP/BlockBusterGame" | grep -E "OBJC_CLASS_.*_(AVCapture|ARSession|ARWorldTracking)" | sort -u | tr '\n' ' ' || true)
+          CAMTEXT=$(cfg cameraUsage)
+          if [ -n "$CAMTEXT" ]; then plutil -replace NSCameraUsageDescription -string "$CAMTEXT" "$PLIST"; fi
+          if [ -z "$CAMERA" ]; then echo "Camera: not in the app"; elif [ -n "$CAMTEXT" ]; then echo "Camera: in the app, with its usage description"; else echo "::warning::The app refers to the camera and has no Camera Usage Description (Project Settings > Platforms > iOS; App Store Connect asks for NSCameraUsageDescription, ITMS-90683): $CAMERA"; fi
+          plutil -replace CFBundleDisplayName -string "$(cfg product)" "$PLIST"
+          ORIENT=$(node -p "JSON.stringify(require('./upload/bb-ios/config.json').orientations)")
+          plutil -replace UISupportedInterfaceOrientations -json "$ORIENT" "$PLIST"
+          plutil -replace "UISupportedInterfaceOrientations~ipad" -json "$ORIENT" "$PLIST"
+          # Ads: the AdMob app id, Google's SKAdNetwork ids and the tracking question (Info.plist), as in the WebView app.
+          if [ "$(node -p "!!require('./upload/bb-ios/config.json').ads")" = "true" ]; then
+            plutil -replace GADApplicationIdentifier -string "$(cfg ads.appId)" "$PLIST"
+            SKAD=$(node -p "JSON.stringify(require('./upload/bb-ios/config.json').ads.skAdNetworks.map((id) => ({ SKAdNetworkIdentifier: id })))")
+            plutil -replace SKAdNetworkItems -json "$SKAD" "$PLIST"
+            TRACK=$(cfg ads.tracking)
+            if [ -n "$TRACK" ]; then plutil -replace NSUserTrackingUsageDescription -string "$TRACK" "$PLIST"; fi
+            echo "AdMob app $(cfg ads.appId)"
+          fi
+          node -e '
+            const fs = require("fs");
+            const { localized } = require(require("path").resolve(process.argv[1]));
+            for (const [lang, texts] of Object.entries(localized || {})) {
+              const dir = process.argv[2] + "/" + lang + ".lproj";
+              fs.mkdirSync(dir, { recursive: true });
+              fs.writeFileSync(dir + "/InfoPlist.strings", JSON.stringify(texts));
+              console.log("Localized: " + lang + " " + Object.keys(texts).join(", "));
+            }
+          ' ./upload/bb-ios/config.json "$APP"
+          for F in "$APP"/*.lproj/InfoPlist.strings; do
+            if [ -f "$F" ]; then plutil -convert binary1 "$F"; fi
+          done
+          if [ "$(node -p "const c = require('./upload/bb-ios/config.json'); !!(c.ads && c.firebase && c.firebase.analytics !== false)")" = "true" ]; then
+            plutil -replace FIREBASE_ANALYTICS_COLLECTION_ENABLED -bool NO "$PLIST"
+            echo "Firebase Analytics: off until the player's consent"
+          fi
+          if [ "$(node -p "const c = require('./upload/bb-ios/config.json'); !!(c.ads && c.firebase && c.firebase.crashlytics)")" = "true" ]; then
+            plutil -replace FirebaseCrashlyticsCollectionEnabled -bool NO "$PLIST"
+            echo "Crashlytics: off until the player's consent"
+          fi
+          # Firebase reads GoogleService-Info.plist from the app's own folder.
+          if [ -f upload/bb-ios/GoogleService-Info.plist ]; then cp upload/bb-ios/GoogleService-Info.plist "$APP/"; echo "Firebase: GoogleService-Info.plist"; fi
+          if [ "$(cfg configuration)" != "Shipping" ]; then
+            plutil -replace BBDevelopment -bool YES "$PLIST"
+            # (The log in Documents: the Files app shows it under On My iPhone.)
+            plutil -replace UIFileSharingEnabled -bool YES "$PLIST"
+            plutil -replace LSSupportsOpeningDocumentsInPlace -bool YES "$PLIST"
+          fi
+          # The icon: an asset catalog with the one 1024 picture, compiled into the app.
+          ICONS="$RUNNER_TEMP/Icon.xcassets/AppIcon.appiconset"
+          mkdir -p "$ICONS"
+          cp upload/bb-ios/AppIcon.png "$ICONS/AppIcon-1024.png"
+          printf '%s' '{"info":{"author":"xcode","version":1}}' > "$RUNNER_TEMP/Icon.xcassets/Contents.json"
+          printf '%s' '{"images":[{"filename":"AppIcon-1024.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"xcode","version":1}}' > "$ICONS/Contents.json"
+          xcrun actool "$RUNNER_TEMP/Icon.xcassets" --compile "$APP" --platform iphoneos --minimum-deployment-target 16.0 \
+            --app-icon AppIcon --target-device iphone --target-device ipad --output-partial-info-plist "$RUNNER_TEMP/icon.plist" > /dev/null
+          /usr/libexec/PlistBuddy -c "Merge $RUNNER_TEMP/icon.plist" "$PLIST"
+          # The app's own privacy manifest: what the host and the engine inside it use of the interfaces Apple asks a reason for
+          # (the SDKs bring their own): settings of this app, times of its own files, time since the start, free space before saving.
+          printf '%s' '<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict><key>NSPrivacyAccessedAPITypes</key><array><dict><key>NSPrivacyAccessedAPIType</key><string>NSPrivacyAccessedAPICategoryUserDefaults</string><key>NSPrivacyAccessedAPITypeReasons</key><array><string>CA92.1</string></array></dict><dict><key>NSPrivacyAccessedAPIType</key><string>NSPrivacyAccessedAPICategoryFileTimestamp</string><key>NSPrivacyAccessedAPITypeReasons</key><array><string>C617.1</string></array></dict><dict><key>NSPrivacyAccessedAPIType</key><string>NSPrivacyAccessedAPICategorySystemBootTime</string><key>NSPrivacyAccessedAPITypeReasons</key><array><string>35F9.1</string></array></dict><dict><key>NSPrivacyAccessedAPIType</key><string>NSPrivacyAccessedAPICategoryDiskSpace</string><key>NSPrivacyAccessedAPITypeReasons</key><array><string>E174.1</string></array></dict></array></dict></plist>' > "$APP/PrivacyInfo.xcprivacy"
+          plutil -lint "$APP/PrivacyInfo.xcprivacy"
+          # The frameworks inside the app: the archive is made without signing, and the export signs again only what is signed.
+          # Without this they went out unsigned and App Store Connect refused the app ("Invalid Signature", 2026-12-27).
+          find "$APP/Frameworks" -maxdepth 1 \( -name "*.framework" -o -name "*.dylib" \) -print0 2>/dev/null | while IFS= read -r -d '' F; do
+            codesign --force --sign - --timestamp=none --preserve-metadata=identifier "$F"
+          done
+          codesign --force --sign - --timestamp=none "$APP"
+          # Game Center: an unsigned app carries no entitlements and the export signs with the ones it finds in the app, so
+          # the app is signed ad hoc with the entitlement first (as the WebView app's workflow does).
+          GC=$(node -p "require('./upload/bb-ios/config.json').gameCenter === true")
+          PUSH=$(node -p "!!(require('./upload/bb-ios/config.json').firebase || {}).messaging")
+          if [ "$PUSH" = "true" ]; then plutil -replace UIBackgroundModes -json '["remote-notification"]' "$PLIST"; echo "Push: remote-notification background mode"; fi
+          if [ "$GC" = "true" ] || [ "$PUSH" = "true" ]; then
+            printf '%s' '<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict/></plist>' > "$RUNNER_TEMP/App.entitlements"
+            if [ "$GC" = "true" ]; then /usr/libexec/PlistBuddy -c "Add :com.apple.developer.game-center bool true" "$RUNNER_TEMP/App.entitlements"; echo "Game Center: entitlement added"; fi
+            if [ "$PUSH" = "true" ]; then /usr/libexec/PlistBuddy -c "Add :aps-environment string production" "$RUNNER_TEMP/App.entitlements"; echo "Push: aps-environment entitlement added"; fi
+            codesign --force --sign - --timestamp=none --entitlements "$RUNNER_TEMP/App.entitlements" "$APP"
+            codesign -d --entitlements - "$APP" 2>/dev/null | grep -qE "game-center|aps-environment" && echo "Entitlements placed"
+          fi
+          (
+          if [ "$(node -p "!!(require('./upload/bb-ios/config.json').firebase || {}).crashlytics && require('./upload/bb-ios/config.json').configuration === 'Shipping'")" != "true" ]; then echo "No Crashlytics symbols sent (only a Shipping build with Crashlytics sends them)."; exit 0; fi
+          UP=$(find ~/Library/Developer/Xcode/DerivedData "$PWD" -path "*Crashlytics/upload-symbols" -type f 2>/dev/null | head -n 1)
+          APP=$(ls -d "$RUNNER_TEMP"/App.xcarchive/Products/Applications/*.app | head -n 1)
+          GSP="$APP/GoogleService-Info.plist"; [ -f "$GSP" ] || GSP="$APP/public/GoogleService-Info.plist"
+          if [ -z "$UP" ] || [ ! -f "$GSP" ]; then echo "::warning::Crashlytics' upload-symbols or the app's GoogleService-Info.plist was not found: iOS crash reports show addresses until the dSYMs are uploaded (Firebase console › Crashlytics › dSYMs)"; exit 0; fi
+          "$UP" -gsp "$GSP" -p ios "$RUNNER_TEMP/App.xcarchive/dSYMs" && echo "Crashlytics: dSYMs uploaded" || echo "::warning::Crashlytics' dSYM upload failed"
+          )
+          du -sh "$APP"
+          echo "$(cfg appId) $(cfg version) ($(cfg build)) $(cfg configuration)"
+      - name: App Store Connect API key
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          mkdir -p ~/private_keys
+          KEY=~/private_keys/AuthKey_$ASC_KEY_ID.p8
+          if printf '%s' "$ASC_KEY_P8" | grep -q "BEGIN PRIVATE KEY"; then printf '%s\n' "$ASC_KEY_P8" > "$KEY"; else printf '%s' "$ASC_KEY_P8" | base64 --decode > "$KEY"; fi
+          echo "ASC_KEY_PATH=$KEY" >> "$GITHUB_ENV"
+      - name: Export the IPA
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>teamID</key><string>$APPLE_TEAM_ID</string>
+            <key>signingStyle</key><string>automatic</string>
+            <key>destination</key><string>export</string>
+            <key>uploadSymbols</key><true/>
+            <key>manageAppVersionAndBuildNumber</key><false/>
+          </dict></plist>
+          EOF
+          xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/App.xcarchive" -exportPath "$RUNNER_TEMP/export" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+            -allowProvisioningUpdates -authenticationKeyPath "$ASC_KEY_PATH" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID" > "$RUNNER_TEMP/export.log" 2>&1 \
+            || { cat "$RUNNER_TEMP/export.log"; grep -E "error:|Error Domain" "$RUNNER_TEMP/export.log" | sort -u | head -n 8 | cut -c1-900 | sed 's/^/::error::/'; exit 1; }
+          ls -la "$RUNNER_TEMP/export"
+          # Everything in the app has to carry the team's signature: App Store Connect refuses it otherwise, so stop here.
+          mkdir -p "$RUNNER_TEMP/ipa" && unzip -q -o "$RUNNER_TEMP"/export/*.ipa -d "$RUNNER_TEMP/ipa"
+          SIGNED=$(ls -d "$RUNNER_TEMP"/ipa/Payload/*.app | head -n 1)
+          BAD=""
+          for F in "$SIGNED" "$SIGNED"/Frameworks/*; do
+            [ -e "$F" ] || continue
+            codesign --verify --strict "$F" 2>/dev/null && codesign -dv "$F" 2>&1 | grep -q "TeamIdentifier=$APPLE_TEAM_ID" || BAD="$BAD $(basename "$F")"
+          done
+          if [ -n "$BAD" ]; then echo "::error::Not signed by the team:$BAD"; exit 1; fi
+          echo "Signed: the app and $(ls "$SIGNED/Frameworks" 2>/dev/null | wc -l | tr -d ' ') framework(s)"
+          rm -rf "$RUNNER_TEMP/ipa"
+      - name: Upload to TestFlight
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          if [ "$(node -p "require('./upload/bb-ios/config.json').upload")" != "true" ]; then echo "Not uploading (Project Settings › Platforms › iOS › Upload to TestFlight is off)."; exit 0; fi
+          IPA=$(ls "$RUNNER_TEMP"/export/*.ipa | head -n 1)
+          xcrun altool --upload-app -f "$IPA" -t ios --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ipa
+          path: ${{ runner.temp }}/export/*.ipa
+          retention-days: 3
+          if-no-files-found: error
