@@ -279,6 +279,12 @@ jobs:
           xcrun actool "$RUNNER_TEMP/Icon.xcassets" --compile "$APP" --platform iphoneos --minimum-deployment-target 16.0 \
             --app-icon AppIcon --target-device iphone --target-device ipad --output-partial-info-plist "$RUNNER_TEMP/icon.plist" > /dev/null
           /usr/libexec/PlistBuddy -c "Merge $RUNNER_TEMP/icon.plist" "$PLIST"
+          # The frameworks inside the app: the archive is made without signing, and the export signs again only what is signed.
+          # Without this they went out unsigned and App Store Connect refused the app ("Invalid Signature", 2026-12-27).
+          find "$APP/Frameworks" -maxdepth 1 \( -name "*.framework" -o -name "*.dylib" \) -print0 2>/dev/null | while IFS= read -r -d '' F; do
+            codesign --force --sign - --timestamp=none --preserve-metadata=identifier "$F"
+          done
+          codesign --force --sign - --timestamp=none "$APP"
           # Game Center: an unsigned app carries no entitlements and the export signs with the ones it finds in the app, so
           # the app is signed ad hoc with the entitlement first (as the WebView app's workflow does).
           GC=$(node -p "require('./upload/bb-ios/config.json').gameCenter === true")
@@ -333,6 +339,17 @@ jobs:
             -allowProvisioningUpdates -authenticationKeyPath "$ASC_KEY_PATH" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID" > "$RUNNER_TEMP/export.log" 2>&1 \
             || { cat "$RUNNER_TEMP/export.log"; grep -E "error:|Error Domain" "$RUNNER_TEMP/export.log" | sort -u | head -n 8 | cut -c1-900 | sed 's/^/::error::/'; exit 1; }
           ls -la "$RUNNER_TEMP/export"
+          # Everything in the app has to carry the team's signature: App Store Connect refuses it otherwise, so stop here.
+          mkdir -p "$RUNNER_TEMP/ipa" && unzip -q -o "$RUNNER_TEMP"/export/*.ipa -d "$RUNNER_TEMP/ipa"
+          SIGNED=$(ls -d "$RUNNER_TEMP"/ipa/Payload/*.app | head -n 1)
+          BAD=""
+          for F in "$SIGNED" "$SIGNED"/Frameworks/*; do
+            [ -e "$F" ] || continue
+            codesign --verify --strict "$F" 2>/dev/null && codesign -dv "$F" 2>&1 | grep -q "TeamIdentifier=$APPLE_TEAM_ID" || BAD="$BAD $(basename "$F")"
+          done
+          if [ -n "$BAD" ]; then echo "::error::Not signed by the team:$BAD"; exit 1; fi
+          echo "Signed: the app and $(ls "$SIGNED/Frameworks" 2>/dev/null | wc -l | tr -d ' ') framework(s)"
+          rm -rf "$RUNNER_TEMP/ipa"
       - name: Upload to TestFlight
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
