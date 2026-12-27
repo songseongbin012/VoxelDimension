@@ -279,6 +279,10 @@ jobs:
           xcrun actool "$RUNNER_TEMP/Icon.xcassets" --compile "$APP" --platform iphoneos --minimum-deployment-target 16.0 \
             --app-icon AppIcon --target-device iphone --target-device ipad --output-partial-info-plist "$RUNNER_TEMP/icon.plist" > /dev/null
           /usr/libexec/PlistBuddy -c "Merge $RUNNER_TEMP/icon.plist" "$PLIST"
+          # The app's own privacy manifest: what the host and the engine inside it use of the interfaces Apple asks a reason for
+          # (the SDKs bring their own): settings of this app, times of its own files, time since the start, free space before saving.
+          printf '%s' '<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict><key>NSPrivacyAccessedAPITypes</key><array><dict><key>NSPrivacyAccessedAPIType</key><string>NSPrivacyAccessedAPICategoryUserDefaults</string><key>NSPrivacyAccessedAPITypeReasons</key><array><string>CA92.1</string></array></dict><dict><key>NSPrivacyAccessedAPIType</key><string>NSPrivacyAccessedAPICategoryFileTimestamp</string><key>NSPrivacyAccessedAPITypeReasons</key><array><string>C617.1</string></array></dict><dict><key>NSPrivacyAccessedAPIType</key><string>NSPrivacyAccessedAPICategorySystemBootTime</string><key>NSPrivacyAccessedAPITypeReasons</key><array><string>35F9.1</string></array></dict><dict><key>NSPrivacyAccessedAPIType</key><string>NSPrivacyAccessedAPICategoryDiskSpace</string><key>NSPrivacyAccessedAPITypeReasons</key><array><string>E174.1</string></array></dict></array></dict></plist>' > "$APP/PrivacyInfo.xcprivacy"
+          plutil -lint "$APP/PrivacyInfo.xcprivacy"
           # The frameworks inside the app: the archive is made without signing, and the export signs again only what is signed.
           # Without this they went out unsigned and App Store Connect refused the app ("Invalid Signature", 2026-12-27).
           find "$APP/Frameworks" -maxdepth 1 \( -name "*.framework" -o -name "*.dylib" \) -print0 2>/dev/null | while IFS= read -r -d '' F; do
