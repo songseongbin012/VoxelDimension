@@ -1,0 +1,208 @@
+# Made by the BlockBuster Builder (Platforms › Package Project › iOS, Runtime = Native). It is written again before
+# every build: change the Builder, not this file.
+name: BlockBuster iOS simulator check
+run-name: BlockBuster iOS simulator check ${{ inputs.request }}
+on:
+  workflow_dispatch:
+    inputs:
+      asset:
+        description: The game archive (release asset id)
+        required: true
+      request:
+        description: The Builder's build id
+        required: true
+permissions:
+  contents: write
+env:
+  BN_COMMIT: 4043f591e91caa34a75a929cf117b6ba11636c54
+  ARCANA_COMMIT: fe41b17dedea47b5dead98f0271ca284e94ac6a8
+  MINIAUDIO_TAG: 0.11.24
+jobs:
+  ios:
+    runs-on: macos-26
+    timeout-minutes: 150
+    steps:
+      - name: Pick the newest Xcode
+        run: |
+          XC=$(ls -d /Applications/Xcode_*.app 2>/dev/null | grep -v -i beta | sort -V | tail -n 1)
+          if [ -n "$XC" ]; then sudo xcode-select -s "$XC/Contents/Developer"; fi
+          xcodebuild -version
+          cmake --version | head -n 1
+      - name: Download the game
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/octet-stream" \
+            "https://api.github.com/repos/${{ github.repository }}/releases/assets/${{ inputs.asset }}" -o game.tar.gz
+          mkdir upload
+          tar -xzf game.tar.gz -C upload
+          rm game.tar.gz
+          du -sh upload/game upload/native
+          echo "HOST_HASH=$(cat upload/native/android/host.patch upload/native/patches/*.patch | shasum | cut -c1-16)" >> "$GITHUB_ENV"
+      # Babylon Native's sources and Xcode's build products from the last run (only what changed is compiled again).
+      - name: Restore the engine build
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            bn
+          key: bn-iossim-1-${{ env.BN_COMMIT }}-${{ env.HOST_HASH }}-${{ github.run_id }}
+          restore-keys: |
+            bn-iossim-1-${{ env.BN_COMMIT }}-${{ env.HOST_HASH }}-
+            bn-iossim-1-${{ env.BN_COMMIT }}-
+      - name: Engine sources (Babylon Native + patches)
+        run: |
+          set -e
+          mkdir -p bn
+          get() { # folder url commit
+            if [ ! -d "$1/.git" ]; then
+              git init -q "$1" && git -C "$1" remote add origin "$2"
+              git -C "$1" fetch -q --depth 1 origin "$3" && git -C "$1" -c core.autocrlf=false checkout -q FETCH_HEAD
+            fi
+          }
+          apply_patch() { # folder patch...: applied once, in order; a changed patch puts the sources back first. A patch that does not apply stops the build.
+            local folder="$1"; shift
+            cat "$@" > "$folder.wanted"
+            if [ -f "$folder.applied" ] && cmp -s "$folder.applied" "$folder.wanted"; then echo "kept: $(basename -a "$@" | tr "\n" " ")"; return; fi
+            rm -f "$folder.applied"
+            git -C "$folder" checkout -q -- . && git -C "$folder" clean -fdq
+            for patch in "$@"; do
+              git -C "$folder" apply --ignore-whitespace --whitespace=nowarn "$patch" || { echo "::error::$(basename "$patch") does not apply to $folder"; exit 1; }
+              echo "applied: $(basename "$patch")"
+            done
+            mv "$folder.wanted" "$folder.applied"
+          }
+          get bn/BabylonNative https://github.com/BabylonJS/BabylonNative.git "$BN_COMMIT"
+          # (texture-blocks: a texture file of GPU blocks - ASTC in a KTX file - goes to the GPU as it is.)
+          apply_patch bn/BabylonNative "$PWD/upload/native/android/host.patch" "$PWD/upload/native/patches/texture-blocks.patch"
+          get bn/arcana https://github.com/microsoft/arcana.cpp.git "$ARCANA_COMMIT"
+          apply_patch bn/arcana "$PWD/upload/native/patches/arcana-kept-threads.patch"
+          if [ ! -d bn/miniaudio ]; then git clone -q --depth 1 --branch "$MINIAUDIO_TAG" https://github.com/mackron/miniaudio.git bn/miniaudio; fi
+          # The host's own sources at a fixed place (the build's paths stay the same from run to run).
+          rm -rf bn/host && cp -R upload/native bn/host
+      # NativeCamera and NativeXr (ARKit) are on by default; no game uses them, and App Store Connect refuses an app that
+      # refers to the camera without a usage text (ITMS-90683). The check after the archive looks for the camera again.
+      - name: Xcode project (CMake)
+        run: |
+          set -e
+          cmake -G Xcode -S bn/BabylonNative -B bn/build \
+            -D IOS=ON -D PLATFORM=SIMULATORARM64 -D DEPLOYMENT_TARGET=16.0 \
+            -D BABYLON_NATIVE_BUILD_APPS=OFF -D CMAKE_XCODE_GENERATE_SCHEME=ON \
+            -D BABYLON_NATIVE_PLUGIN_NATIVECAMERA=OFF -D BABYLON_NATIVE_PLUGIN_NATIVEXR=OFF \
+            -D CMAKE_XCODE_ATTRIBUTE_SKIP_INSTALL=YES -D CMAKE_SUPPRESS_REGENERATION=ON \
+            -D "BB_GAME_APP_DIR=$PWD/bn/host/ios" -D "BB_HOST_SOURCE_DIR=$PWD/bn/host/Source" \
+            -D "BB_MINIAUDIO_DIR=$PWD/bn/miniaudio" -D "FETCHCONTENT_SOURCE_DIR_ARCANA.CPP=$PWD/bn/arcana" \
+            -D "BB_IOS_BUNDLE_ID=$(node -p "require('./upload/bb-ios/config.json').appId")" > configure.log 2>&1 \
+            || { tail -n 80 configure.log; exit 1; }
+          tail -n 5 configure.log
+      # The plugin's ad / Firebase SDKs as Swift packages of the app target (the plugin compiles those parts only with them).
+      # CMake writes no package references: they go into the generated project here (it is not regenerated by the build).
+      - name: SDKs (Swift packages)
+        run: |
+          set -e
+          ADS=$(node -p "!!require('./upload/bb-ios/config.json').ads")
+          FIREBASE=$(node -p "!!require('./upload/bb-ios/config.json').firebase")
+          FIREBASE_PRODUCTS=$(node -p "const f = require('./upload/bb-ios/config.json').firebase || {}; ['FirebaseCore', f.analytics !== false ? 'FirebaseAnalytics' : '', f.crashlytics ? 'FirebaseCrashlytics' : '', f.remoteConfig ? 'FirebaseRemoteConfig' : '', f.messaging ? 'FirebaseMessaging' : ''].filter(Boolean).join(',')")
+          UNITY=$(node -p "!!(require('./upload/bb-ios/config.json').ads || {}).unity")
+          META=$(node -p "!!(require('./upload/bb-ios/config.json').ads || {}).meta")
+          if [ "$ADS" != "true" ] && [ "$FIREBASE" != "true" ]; then echo "No ads or Firebase: no packages."; exit 0; fi
+          gem install --user-install --no-document xcodeproj > /dev/null
+          export GEM_HOME="$(ruby -e 'print Gem.user_dir')"
+          cat > "$RUNNER_TEMP/packages.rb" <<'RUBY'
+          require 'xcodeproj'
+          project = Xcodeproj::Project.open('bn/build/BabylonNative.xcodeproj')
+          target = project.targets.find { |t| t.name == 'BlockBusterGame' } or abort('no BlockBusterGame target')
+          add = lambda do |url, requirement, products|
+            ref = project.new(Xcodeproj::Project::Object::XCRemoteSwiftPackageReference)
+            ref.repositoryURL = url
+            ref.requirement = requirement
+            project.root_object.package_references << ref
+            products.each do |name|
+              dep = project.new(Xcodeproj::Project::Object::XCSwiftPackageProductDependency)
+              dep.package = ref
+              dep.product_name = name
+              target.package_product_dependencies << dep
+              file = project.new(Xcodeproj::Project::Object::PBXBuildFile)
+              file.product_ref = dep
+              target.frameworks_build_phase.files << file
+            end
+            puts "package #{url} #{products.join(', ')}"
+          end
+          if ENV['ADS'] == 'true'
+            add.call('https://github.com/googleads/swift-package-manager-google-mobile-ads.git', { 'kind' => 'exactVersion', 'version' => '13.13.0' }, ['GoogleMobileAds'])
+            add.call('https://github.com/googleads/swift-package-manager-google-user-messaging-platform.git', { 'kind' => 'upToNextMajorVersion', 'minimumVersion' => '3.1.0' }, ['GoogleUserMessagingPlatform'])
+          end
+          if ENV['ADS'] == 'true' && ENV['UNITY'] == 'true'
+            add.call('https://github.com/googleads/googleads-mobile-ios-mediation-unity.git', { 'kind' => 'revision', 'revision' => '85ed786e866d6de9cdb30c9059c36d77bcb76af4' }, ['UnityAdapterTarget'])
+            add.call('https://github.com/Unity-Technologies/Unity-Ads-Swift-Package.git', { 'kind' => 'exactVersion', 'version' => '4.22.0' }, ['UnityAds'])
+          end
+          if ENV['ADS'] == 'true' && ENV['META'] == 'true'
+            add.call('https://github.com/googleads/googleads-mobile-ios-mediation-meta.git', { 'kind' => 'revision', 'revision' => '1b27e078d5bbce9ee28ab102af6a113b2e95942d' }, ['MetaAdapterTarget'])
+            add.call('https://github.com/facebook/FBAudienceNetwork.git', { 'kind' => 'exactVersion', 'version' => '6.22.1' }, ['FBAudienceNetwork'])
+          end
+          if ENV['FIREBASE'] == 'true'
+            add.call('https://github.com/firebase/firebase-ios-sdk.git', { 'kind' => 'upToNextMajorVersion', 'minimumVersion' => '11.0.0' }, ENV['FIREBASE_PRODUCTS'].split(','))
+          end
+          # SYMROOT (CMake sets it for the project) is what Xcode calls legacy build locations, which refuse packages; each
+          # target keeps its own CONFIGURATION_BUILD_DIR, so the libraries are still built where the link step looks.
+          ([project] + project.targets).each do |owner|
+            owner.build_configurations.each { |c| c.build_settings.delete('SYMROOT') }
+          end
+          # The app itself is built in Xcode's own products folder: the packages put their resource bundles there (Firebase's
+          # Promises / nanopb / GoogleUtilities privacy bundles), and the app's copy step looked for them in the folder CMake
+          # names for the app, where they never are - the archive failed at that copy. The libraries the app links are named
+          # by their paths, so they are found as before.
+          target.build_configurations.each do |c|
+            puts "app products folder (#{c.name}): #{c.build_settings['CONFIGURATION_BUILD_DIR']} -> Xcode's"
+            c.build_settings.delete('CONFIGURATION_BUILD_DIR')
+          end
+          project.save
+          RUBY
+          ADS="$ADS" UNITY="$UNITY" META="$META" FIREBASE="$FIREBASE" FIREBASE_PRODUCTS="$FIREBASE_PRODUCTS" ruby "$RUNNER_TEMP/packages.rb"
+          # CMake's workspace asks for the legacy build locations (each target's own), which refuse Swift packages: the
+          # workspace takes Xcode's default (the targets still name their own build folders).
+          WS=bn/build/BabylonNative.xcodeproj/project.xcworkspace/xcshareddata/WorkspaceSettings.xcsettings
+          mkdir -p "$(dirname "$WS")"
+          [ -f "$WS" ] || printf '%s' '<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict/></plist>' > "$WS"
+          plutil -replace BuildLocationStyle -string UseAppPreferences "$WS"
+          plutil -replace DerivedDataLocationStyle -string Default "$WS"
+          plutil -remove CustomBuildLocationType "$WS" 2>/dev/null || true
+          cat "$WS"
+          xcodebuild -resolvePackageDependencies -project bn/build/BabylonNative.xcodeproj -scheme BlockBusterGame -derivedDataPath bn/dd | tail -n 5
+      - name: Build the app for the simulator
+        run: |
+          cfg() { node -p "require('./upload/bb-ios/config.json').$1"; }
+          STATUS=0
+          xcodebuild -project bn/build/BabylonNative.xcodeproj -scheme BlockBusterGame -configuration Release \
+            -sdk iphonesimulator -destination "generic/platform=iOS Simulator" -derivedDataPath bn/dd ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
+            MARKETING_VERSION="$(cfg version)" CURRENT_PROJECT_VERSION="$(cfg build)" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build > build.log 2>&1 || STATUS=$?
+          if [ $STATUS -ne 0 ]; then grep -E "error:|error |fatal|Undefined symbol|ld: " build.log | sort -u | head -n 80; tail -n 40 build.log; exit $STATUS; fi
+          APP=$(find bn/dd/Build/Products bn/build -name BlockBusterGame.app -maxdepth 6 -type d | head -n 1)
+          echo "app: $APP"; mkdir -p "$RUNNER_TEMP/sim" && cp -R "$APP" "$RUNNER_TEMP/sim/Game.app"
+          file "$RUNNER_TEMP/sim/Game.app/BlockBusterGame"
+      - name: Keep the engine build
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            bn
+          key: bn-iossim-1-${{ env.BN_COMMIT }}-${{ env.HOST_HASH }}-${{ github.run_id }}
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: logs
+          path: |
+            configure.log
+            build.log
+          retention-days: 3
+          if-no-files-found: ignore
+      - name: Run it in the simulator and take pictures
+        run: |
+          bash upload/bb-ios/simrun.sh || echo "simrun ended $?"
+          mkdir -p "$RUNNER_TEMP/export" && (cd simout && zip -q -r "$RUNNER_TEMP/export/sim.ipa" .)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ipa
+          path: ${{ runner.temp }}/export/*.ipa
+          retention-days: 3
