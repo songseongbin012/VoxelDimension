@@ -183,6 +183,7 @@ jobs:
               put("void freePtr(void* _ptr","BX_UNUSED(_location); if(true){ ::free(_ptr); return; }");
               t="#include <stdlib.h>\n"+t; fs.writeFileSync(f,t); console.log("bx heap -> malloc");
             }'
+          if [ -f bn/host/ios/bgfx-diag.mjs ]; then node bn/host/ios/bgfx-diag.mjs bn/build/_deps/bgfx-src/src; fi
           xcodebuild -project bn/build/BabylonNative.xcodeproj -scheme BlockBusterGame -configuration Release \
             -enableAddressSanitizer YES GCC_GENERATE_DEBUGGING_SYMBOLS=YES DEBUG_INFORMATION_FORMAT=dwarf STRIP_INSTALLED_PRODUCT=NO COPY_PHASE_STRIP=NO \
             -sdk iphonesimulator -destination "generic/platform=iOS Simulator" -derivedDataPath bn/dd ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
@@ -209,8 +210,13 @@ jobs:
           retention-days: 3
           if-no-files-found: ignore
       - name: Run it in the simulator and take pictures
+        timeout-minutes: 45
+        continue-on-error: true
         run: |
-          bash upload/bb-ios/simrun.sh || echo "simrun ended $?"
+          mkdir -p simout; bash upload/bb-ios/simrun.sh 2>&1 | tee simout/simrun.txt
+      - name: Pack what it left
+        if: always()
+        run: |
           mkdir -p "$RUNNER_TEMP/export" && (cd simout && zip -q -r "$RUNNER_TEMP/export/sim.ipa" .)
       - uses: actions/upload-artifact@v4
         if: always()
