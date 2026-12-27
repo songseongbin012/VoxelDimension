@@ -45,10 +45,10 @@ jobs:
         with:
           path: |
             bn
-          key: bn-iossim-1-${{ env.BN_COMMIT }}-${{ env.HOST_HASH }}-${{ github.run_id }}
+          key: bn-iosasan-1-${{ env.BN_COMMIT }}-${{ env.HOST_HASH }}-${{ github.run_id }}
           restore-keys: |
-            bn-iossim-1-${{ env.BN_COMMIT }}-${{ env.HOST_HASH }}-
-            bn-iossim-1-${{ env.BN_COMMIT }}-
+            bn-iosasan-1-${{ env.BN_COMMIT }}-${{ env.HOST_HASH }}-
+            bn-iosasan-1-${{ env.BN_COMMIT }}-
       - name: Engine sources (Babylon Native + patches)
         run: |
           set -e
@@ -172,7 +172,19 @@ jobs:
         run: |
           cfg() { node -p "require('./upload/bb-ios/config.json').$1"; }
           STATUS=0
+          # bx's own heap goes to the system's malloc, so the address checker sees every block of the renderer
+          node -e '
+            const fs=require("fs"),f="bn/build/_deps/bx-src/src/blk.cpp";let t=fs.readFileSync(f,"utf8");
+            if(!t.includes("BBASAN")){
+              const head=(s)=>{const i=t.indexOf(s);if(i<0)throw Error("no "+s);return t.indexOf("{",i)+1;};
+              const put=(s,c)=>{const i=head(s);t=t.slice(0,i)+"\n#if 1 // BBASAN\n"+c+"\n#endif\n"+t.slice(i);};
+              put("void* allocPtr(AllocatorBlkI* _allocator","BX_UNUSED(_allocator,_location); if(true){ if(_alignment<=16) return ::malloc(_size); void* p=NULL; ::posix_memalign(&p,_alignment,_size); return p; }");
+              put("void* reallocPtr(AllocatorBlkI* _allocator","BX_UNUSED(_allocator,_location,_alignment); if(true){ if(0==_size){ ::free(_ptr); return NULL; } return ::realloc(_ptr,_size); }");
+              put("void freePtr(void* _ptr","BX_UNUSED(_location); if(true){ ::free(_ptr); return; }");
+              t="#include <stdlib.h>\n"+t; fs.writeFileSync(f,t); console.log("bx heap -> malloc");
+            }'
           xcodebuild -project bn/build/BabylonNative.xcodeproj -scheme BlockBusterGame -configuration Release \
+            -enableAddressSanitizer YES GCC_GENERATE_DEBUGGING_SYMBOLS=YES DEBUG_INFORMATION_FORMAT=dwarf STRIP_INSTALLED_PRODUCT=NO COPY_PHASE_STRIP=NO \
             -sdk iphonesimulator -destination "generic/platform=iOS Simulator" -derivedDataPath bn/dd ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
             MARKETING_VERSION="$(cfg version)" CURRENT_PROJECT_VERSION="$(cfg build)" \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build > build.log 2>&1 || STATUS=$?
@@ -186,7 +198,7 @@ jobs:
         with:
           path: |
             bn
-          key: bn-iossim-1-${{ env.BN_COMMIT }}-${{ env.HOST_HASH }}-${{ github.run_id }}
+          key: bn-iosasan-1-${{ env.BN_COMMIT }}-${{ env.HOST_HASH }}-${{ github.run_id }}
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
