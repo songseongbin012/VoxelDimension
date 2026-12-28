@@ -188,6 +188,7 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           cfg() { node -p "require('./upload/bb-ios/config.json').$1"; }
+          if [ -f bn/host/ios/bx-wait.mjs ]; then node bn/host/ios/bx-wait.mjs bn/build/_deps; fi
           STATUS=0
           xcodebuild -project bn/build/BabylonNative.xcodeproj -scheme BlockBusterGame -configuration Release \
             -destination "generic/platform=iOS" -derivedDataPath bn/dd -archivePath "$RUNNER_TEMP/App.xcarchive" \
